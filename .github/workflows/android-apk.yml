@@ -22,40 +22,134 @@ jobs:
           cat > Cargo.toml <<'EOF'
           [package]
           name = "horizon_teste"
-          version = "0.1.0"
+          version = "0.2.0"
           edition = "2021"
 
           [lib]
           crate-type = ["cdylib"]
 
+          # Mesmas versoes que o Horizon usa.
           [dependencies]
-          android-activity = { version = "0.6", features = ["native-activity"] }
+          winit = { version = "=0.30.13", features = ["android-native-activity"] }
+          wgpu = { version = "=31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+          pollster = "0.4"
           EOF
           cat > src/lib.rs <<'EOF'
-          use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-          use std::time::Duration;
+          use std::sync::Arc;
+          use winit::application::ApplicationHandler;
+          use winit::event::{TouchPhase, WindowEvent};
+          use winit::event_loop::{ActiveEventLoop, EventLoop};
+          use winit::platform::android::{activity::AndroidApp, EventLoopBuilderExtAndroid};
+          use winit::window::{Window, WindowId};
+
+          struct Tela {
+              window: Arc<Window>,
+              surface: wgpu::Surface<'static>,
+              device: wgpu::Device,
+              queue: wgpu::Queue,
+              config: wgpu::SurfaceConfiguration,
+          }
+
+          impl Tela {
+              fn nova(event_loop: &ActiveEventLoop) -> Tela {
+                  let window = Arc::new(event_loop.create_window(Window::default_attributes()).unwrap());
+                  let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                  desc.backends = wgpu::Backends::VULKAN;
+                  let instance = wgpu::Instance::new(desc);
+                  let surface = instance.create_surface(window.clone()).unwrap();
+                  let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                      compatible_surface: Some(&surface),
+                      ..Default::default()
+                  }))
+                  .expect("sem placa Vulkan");
+                  let (device, queue) =
+                      pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                          .expect("sem dispositivo Vulkan");
+                  let size = window.inner_size();
+                  let config = surface
+                      .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+                      .expect("tela incompativel");
+                  surface.configure(&device, &config);
+                  Tela { window, surface, device, queue, config }
+              }
+
+              fn desenhar(&self, azul: bool) {
+                  let frame = match self.surface.get_current_texture() {
+                      wgpu::CurrentSurfaceTexture::Success(f)
+                      | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                      _ => {
+                          self.surface.configure(&self.device, &self.config);
+                          self.window.request_redraw();
+                          return;
+                      }
+                  };
+                  let view = frame.texture.create_view(&Default::default());
+                  let mut encoder = self.device.create_command_encoder(&Default::default());
+                  let cor = if azul { wgpu::Color::BLUE } else { wgpu::Color::GREEN };
+                  drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                      color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                          view: &view,
+                          depth_slice: None,
+                          resolve_target: None,
+                          ops: wgpu::Operations {
+                              load: wgpu::LoadOp::Clear(cor),
+                              store: wgpu::StoreOp::Store,
+                          },
+                      })],
+                      ..Default::default()
+                  }));
+                  self.queue.submit([encoder.finish()]);
+                  self.queue.present(frame);
+              }
+          }
+
+          #[derive(Default)]
+          struct App {
+              tela: Option<Tela>,
+              azul: bool,
+          }
+
+          impl ApplicationHandler for App {
+              fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                  let tela = Tela::nova(event_loop);
+                  tela.window.request_redraw();
+                  self.tela = Some(tela);
+              }
+
+              fn suspended(&mut self, _: &ActiveEventLoop) {
+                  self.tela = None;
+              }
+
+              fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+                  let Some(tela) = self.tela.as_mut() else { return };
+                  match event {
+                      WindowEvent::Resized(size) => {
+                          tela.config.width = size.width.max(1);
+                          tela.config.height = size.height.max(1);
+                          tela.surface.configure(&tela.device, &tela.config);
+                          tela.window.request_redraw();
+                      }
+                      WindowEvent::Touch(toque) if toque.phase == TouchPhase::Started => {
+                          self.azul = !self.azul;
+                          tela.window.request_redraw();
+                      }
+                      WindowEvent::RedrawRequested => tela.desenhar(self.azul),
+                      _ => {}
+                  }
+              }
+          }
 
           #[no_mangle]
           fn android_main(app: AndroidApp) {
-              let mut rodando = true;
-              while rodando {
-                  app.poll_events(Some(Duration::from_millis(100)), |evento| {
-                      if let PollEvent::Main(MainEvent::Destroy) = evento {
-                          rodando = false;
-                      }
-                  });
-                  // Consome os toques para o Android nao achar que o app travou.
-                  if let Ok(mut toques) = app.input_events_iter() {
-                      while toques.next(|_| InputStatus::Unhandled) {}
-                  }
-              }
+              let event_loop = EventLoop::builder().with_android_app(app).build().unwrap();
+              event_loop.run_app(&mut App::default()).unwrap();
           }
           EOF
           cat > AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="dev.joaozinho.horizonteste"
-              android:versionCode="1" android:versionName="0.1">
+              android:versionCode="2" android:versionName="0.2">
             <application android:label="Horizon Teste" android:hasCode="false"
                 android:extractNativeLibs="true">
               <activity android:name="android.app.NativeActivity" android:exported="true"
